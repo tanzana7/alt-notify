@@ -36,6 +36,7 @@ import { createDiscordNotificationSender } from "./services/discord-notification
 import { getGuildGateState, shouldLeaveNewGuild } from "./services/guild-gate.js";
 import { PrivacyDeletionService } from "./services/privacy-deletion.js";
 import { InspectionFailures } from "./services/inspection-failures.js";
+import { startHttpServer } from "./http-server.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import path from "node:path";
@@ -55,21 +56,34 @@ function failStopDatabase(): void {
   disconnectGateway();
   setImmediate(() => process.exit(1));
 }
-const db = await SqliteDatabase.open(config.DATABASE_PATH, { requireExisting: true, onFatalPersistenceError: failStopDatabase });
-const privacyStatus = JSON.parse((await executeFile("sudo", ["-n", "/usr/local/sbin/altnoti-privacy", "status"], { timeout: 15_000 })).stdout) as { cleanupPending?: boolean; databaseDeleted?: boolean };
-if (typeof privacyStatus.cleanupPending !== "boolean" || typeof privacyStatus.databaseDeleted !== "boolean") throw new Error("Privacy deletion state invalid; service not started");
-if (privacyStatus.cleanupPending) {
-  if (privacyStatus.databaseDeleted !== true) throw new Error("Privacy deletion remains unconfirmed; service not started");
-  // Only a deletion already confirmed against the disk DB may be resumed.
-  await executeFile("sudo", ["-n", "/usr/local/sbin/altnoti-privacy", "finish"], { timeout: 90_000 });
+const isRender = process.env.RENDER === "true";
+const db = await SqliteDatabase.open(config.DATABASE_PATH, { requireExisting: !isRender, onFatalPersistenceError: failStopDatabase });
+if (!isRender) {
+  const privacyStatus = JSON.parse((await executeFile("sudo", ["-n", "/usr/local/sbin/altnoti-privacy", "status"], { timeout: 15_000 })).stdout) as { cleanupPending?: boolean; databaseDeleted?: boolean };
+  if (typeof privacyStatus.cleanupPending !== "boolean" || typeof privacyStatus.databaseDeleted !== "boolean") throw new Error("Privacy deletion state invalid; service not started");
+  if (privacyStatus.cleanupPending) {
+    if (privacyStatus.databaseDeleted !== true) throw new Error("Privacy deletion remains unconfirmed; service not started");
+    // Only a deletion already confirmed against the disk DB may be resumed.
+    await executeFile("sudo", ["-n", "/usr/local/sbin/altnoti-privacy", "finish"], { timeout: 90_000 });
+  }
 }
 db.cleanup();
 const accounts = new AccountService(db, config.DEVELOPER_TEST_DISCORD_ID, config.LINK_CODE_PEPPER, config.FREE_LINK_LIMIT);
-const privacyDeletion = new PrivacyDeletionService(accounts, {
-  async begin() { await executeFile("sudo", ["-n", "/usr/local/sbin/altnoti-privacy", "begin"], { timeout: 15_000 }); },
-  async databaseDeleted() { await executeFile("sudo", ["-n", "/usr/local/sbin/altnoti-privacy", "database-deleted"], { timeout: 15_000 }); },
-  async finish() { await executeFile("sudo", ["-n", "/usr/local/sbin/altnoti-privacy", "finish"], { timeout: 90_000 }); }
-}, failStopDatabase);
+const privacyDeletion = new PrivacyDeletionService(
+  accounts,
+  isRender
+    ? {
+        async begin() {},
+        async databaseDeleted() {},
+        async finish() {}
+      }
+    : {
+        async begin() { await executeFile("sudo", ["-n", "/usr/local/sbin/altnoti-privacy", "begin"], { timeout: 15_000 }); },
+        async databaseDeleted() { await executeFile("sudo", ["-n", "/usr/local/sbin/altnoti-privacy", "database-deleted"], { timeout: 15_000 }); },
+        async finish() { await executeFile("sudo", ["-n", "/usr/local/sbin/altnoti-privacy", "finish"], { timeout: 90_000 }); }
+      },
+  failStopDatabase
+);
 const watches = new WatchService(db, accounts);
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.DirectMessages],
@@ -315,6 +329,11 @@ const cleanupTimer = setInterval(() => {
   try { db.cleanup(Date.now(), false); } catch (error) { logger.error("database cleanup failed", { error: error instanceof Error ? error.message : "unknown" }); }
 }, 60 * 60 * 1_000);
 const healthcheckTimer = config.HEALTHCHECKS_HEARTBEAT_URL ? setInterval(() => { void healthchecks.check(isGatewayReady(client)); }, config.HEALTHCHECKS_HEARTBEAT_INTERVAL_MS) : undefined;
+const httpServer = startHttpServer(
+  config.PORT,
+  (listeningPort) => logger.info("http server listening", { port: listeningPort }),
+  (error) => logger.error("http server error", { error: error.message })
+);
 
 let shuttingDown = false;
 async function shutdown(signal: string): Promise<void> {
@@ -325,6 +344,10 @@ async function shutdown(signal: string): Promise<void> {
   clearInterval(memoryCleanupTimer);
   clearInterval(cleanupTimer);
   if (healthcheckTimer) clearInterval(healthcheckTimer);
+  await new Promise<void>((resolve) => {
+    httpServer.close(() => resolve());
+    httpServer.closeAllConnections?.();
+  });
   // The systemd stop budget is finite. Wait for a claimed DM to be marked
   // sent/failed before closing SQLite whenever the REST call completes.
   if (!(await notificationWorker.stop(20_000))) logger.warn("notification worker did not finish before shutdown timeout");

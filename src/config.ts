@@ -2,6 +2,7 @@ import { z } from "zod";
 
 const envSchema = z.object({
   APP_NAME: z.string().min(1).max(50).default("Alt Notify"),
+  PORT: z.preprocess((value) => value === "" ? undefined : value, z.coerce.number().int().min(1).max(65535).default(3000)),
   DISCORD_TOKEN: z.string().min(1),
   DISCORD_CLIENT_ID: z.string().min(1),
   DISCORD_DEV_GUILD_ID: z.string().optional(),
