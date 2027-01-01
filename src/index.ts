@@ -60,6 +60,9 @@ const isRender = process.env.RENDER === "true";
 const turso = config.TURSO_DATABASE_URL
   ? { url: config.TURSO_DATABASE_URL, ...(config.TURSO_AUTH_TOKEN ? { authToken: config.TURSO_AUTH_TOKEN } : {}) }
   : undefined;
+if (isRender && !turso) {
+  throw new Error("TURSO_DATABASE_URL is required on Render; refusing to start with ephemeral local SQLite");
+}
 const db = await SqliteDatabase.open(config.DATABASE_PATH, {
   requireExisting: !isRender && !turso,
   onFatalPersistenceError: failStopDatabase,
@@ -155,12 +158,15 @@ async function handleCommand(interaction: ChatInputCommandInteraction): Promise<
     if (interaction.commandName === "main" && subcommand === "set") {
       await interaction.deferReply(interaction.inGuild() ? { flags: MessageFlags.Ephemeral } : {});
       await accounts.registerMain(interaction.user.id, interaction.user.username, async () => { await interaction.user.send({ content: "メインアカウントの登録を確認しました。", allowedMentions: { parse: [] } }); });
+      await db.flush();
       await interaction.editReply("このアカウントをメインアカウントに設定しました。\n次に /link issue を実行してください。");
       return;
     }
     if (interaction.commandName === "link" && subcommand === "issue") {
+      await interaction.deferReply(interaction.inGuild() ? { flags: MessageFlags.Ephemeral } : {});
       const code = accounts.issueLinkCode(interaction.user.id);
-      await privateReply(interaction, `連携コード：${code}\n有効期限：10分\n\n次の順で操作してください。\n1. サブアカウントへ切り替える\n2. /link approve を実行する\n3. このコードを入力する\n4. 表示された承認ボタンを押す`);
+      await db.flush();
+      await interaction.editReply(`連携コード：${code}\n有効期限：10分\n\n次の順で操作してください。\n1. サブアカウントへ切り替える\n2. /link approve を実行する\n3. このコードを入力する\n4. 表示された承認ボタンを押す`);
       return;
     }
     if (interaction.commandName === "link" && subcommand === "approve") {
@@ -180,20 +186,24 @@ async function handleCommand(interaction: ChatInputCommandInteraction): Promise<
         await privateReply(interaction, text);
         return;
       }
+      await interaction.deferReply(interaction.inGuild() ? { flags: MessageFlags.Ephemeral } : {});
       await watches.set(interaction.guildId, interaction.user.id, sub === "on", memberAccessForWatch(async (userId) => {
         const guild = interaction.guild;
         if (!guild) throw new UserFacingError("メンバーを確認できません。時間をおいて再度お試しください。");
         return guild.members.fetch(userId);
       }));
-      await privateReply(interaction, sub === "on" ? "このサーバーの監視を再開しました。" : "このサーバーの監視をOFFにしました。再起動後も維持されます。");
+      await db.flush();
+      await interaction.editReply(sub === "on" ? "このサーバーの監視を再開しました。" : "このサーバーの監視をOFFにしました。再起動後も維持されます。");
       return;
     }
     if (interaction.commandName === "unlink") {
+      await interaction.deferReply(interaction.inGuild() ? { flags: MessageFlags.Ephemeral } : {});
       const status = accounts.getStatus(interaction.user.id);
       const target = interaction.options.getUser("account", false)?.id;
-      if (status.kind === "main" && !target) { await privateReply(interaction, "メインアカウントは、解除するサブアカウントを指定してください。"); return; }
+      if (status.kind === "main" && !target) { await interaction.editReply("メインアカウントは、解除するサブアカウントを指定してください。"); return; }
       const removed = accounts.unlink(interaction.user.id, target);
-      await privateReply(interaction, removed ? "連携を解除しました。未送信の対象通知も停止しました。全データを削除する場合は /account delete を実行してください。" : "連携が見つかりません。");
+      if (removed) await db.flush();
+      await interaction.editReply(removed ? "連携を解除しました。未送信の対象通知も停止しました。全データを削除する場合は /account delete を実行してください。" : "連携が見つかりません。");
       return;
     }
     if (interaction.commandName === "account" && subcommand === "delete") {
@@ -208,6 +218,7 @@ async function handleCommand(interaction: ChatInputCommandInteraction): Promise<
     if (interaction.commandName === "account" && subcommand === "refresh") {
       await interaction.deferReply(interaction.inGuild() ? { flags: MessageFlags.Ephemeral } : {});
       const changed = accounts.refreshDisplayData(interaction.user.id, interaction.user.username, interaction.user.globalName ?? interaction.user.username);
+      if (changed) await db.flush();
       await interaction.editReply(changed
         ? "保存されている表示情報を現在のDiscordアカウント情報へ更新しました。"
         : "更新できる保存情報がありません。");
@@ -236,8 +247,12 @@ async function handleCommand(interaction: ChatInputCommandInteraction): Promise<
 
 let startupGuildIds = new Set<string>();
 let initialReadyHandled = false;
+let lastGatewayDisconnectAt: number | null = Date.now();
+const GATEWAY_HEALTH_GRACE_MS = 2 * 60 * 1_000;
+client.on(Events.Error, (error) => logger.error("discord client error", { error: error.message }));
 client.once(Events.ClientReady, (ready) => {
   const gatewayReady = isGatewayReady(client);
+  if (gatewayReady) lastGatewayDisconnectAt = null;
   logger.info("gateway ready", { guilds: ready.guilds.cache.size, shardCount: client.ws.shards.size, allShardsReady: gatewayReady });
   startupGuildIds = new Set(ready.guilds.cache.keys());
   initialReadyHandled = true;
@@ -265,12 +280,16 @@ function logGatewayConnected(shardId: number): void {
   // A single shard recovering is not enough to validate the whole Gateway.
   // ClientReady covers first login; these events cover re-identify and resume.
   if (isGatewayReady(client)) {
+    lastGatewayDisconnectAt = null;
     logger.info("gateway connected", { shardId });
   }
 }
 client.on(Events.ShardReady, logGatewayConnected);
 client.on(Events.ShardResume, logGatewayConnected);
-client.on(Events.ShardDisconnect, (event, shardId) => logger.warn("gateway disconnected", { code: event.code, shardId }));
+client.on(Events.ShardDisconnect, (event, shardId) => {
+  if (lastGatewayDisconnectAt === null) lastGatewayDisconnectAt = Date.now();
+  logger.warn("gateway disconnected", { code: event.code, shardId });
+});
 client.on(Events.ShardReconnecting, (shardId) => logger.warn("gateway reconnecting", { shardId }));
 client.on(Events.InteractionCreate, async (interaction) => {
   if (interaction.isChatInputCommand()) await handleCommand(interaction);
@@ -299,9 +318,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
   }
   const token = interaction.customId.slice("link-approve:".length);
   try {
+    await interaction.deferUpdate();
     const codeHash = pendingApprovals.consume(token, interaction.user.id);
     const result = accounts.approveLinkByHash(interaction.user.id, codeHash, interaction.user.username);
-    await interaction.update({ content: "連携を承認しました。これで設定完了です。\nBotが導入され、サブアカウントが参加しているサーバーを自動監視します。\n通常は /watch on は不要です。", components: [] });
+    await db.flush();
+    await interaction.editReply({ content: "連携を承認しました。これで設定完了です。\nBotが導入され、サブアカウントが参加しているサーバーを自動監視します。\n通常は /watch on は不要です。", components: [] });
     await client.users.send(result.mainUserId, { content: `サブアカウント「${interaction.user.username}」を連携しました。`, allowedMentions: { parse: [] } }).catch((error: unknown) => logger.warn("link confirmation DM failed", { mainUserId: result.mainUserId, error: error instanceof Error ? error.message : "unknown" }));
   } catch (error) { await privateReply(interaction, interactionError(error, "link approve")); }
 });
@@ -339,7 +360,18 @@ const healthcheckTimer = config.HEALTHCHECKS_HEARTBEAT_URL ? setInterval(() => {
 const httpServer = startHttpServer(
   config.PORT,
   (listeningPort) => logger.info("http server listening", { port: listeningPort }),
-  (error) => logger.error("http server error", { error: error.message })
+  (error) => logger.error("http server error", { error: error.message }),
+  () => {
+    if (!db.isHealthy()) {
+      return { ok: false, reason: "database_unhealthy" };
+    }
+    if (!isGatewayReady(client)) {
+      if (lastGatewayDisconnectAt !== null && Date.now() - lastGatewayDisconnectAt >= GATEWAY_HEALTH_GRACE_MS) {
+        return { ok: false, reason: "gateway_not_ready" };
+      }
+    }
+    return { ok: true };
+  }
 );
 
 let shuttingDown = false;
@@ -357,9 +389,9 @@ async function shutdown(signal: string): Promise<void> {
   });
   // The systemd stop budget is finite. Wait for a claimed DM to be marked
   // sent/failed before closing SQLite whenever the REST call completes.
-  if (!(await notificationWorker.stop(20_000))) logger.warn("notification worker did not finish before shutdown timeout");
+  if (!(await notificationWorker.stop(10_000))) logger.warn("notification worker did not finish before shutdown timeout");
   client.destroy();
-  await db.flush();
+  await db.flush(10_000).catch((error: unknown) => logger.warn("database flush did not finish before shutdown timeout", { error: error instanceof Error ? error.message : "unknown" }));
   db.close();
 }
 process.once("SIGINT", () => { void shutdown("SIGINT"); });

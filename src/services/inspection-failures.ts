@@ -29,6 +29,7 @@ export class InspectionFailures {
     // unbounded disk work during a sustained Discord/API incident.
     const events = [...this.recent(now), now].slice(-1_000);
     const directory = path.dirname(this.file);
+    fs.mkdirSync(directory, { recursive: true });
     const temporary = `${this.file}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
     let fd: number | undefined;
     try {

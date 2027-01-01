@@ -66,12 +66,21 @@ export class TursoSync {
   private readonly client: Client;
   private queue: Promise<void> = Promise.resolve();
   private closed = false;
+  private fatalError: Error | null = null;
 
-  public constructor(config: TursoConfig, private readonly onFatal?: () => void, injectedClient?: Client) {
+  public constructor(config: TursoConfig, private onFatal?: () => void, injectedClient?: Client) {
     this.client = injectedClient ?? createClient({
       url: config.url,
       ...(config.authToken ? { authToken: config.authToken } : {})
     });
+  }
+
+  public setFatalHandler(handler: () => void): void {
+    this.onFatal = handler;
+  }
+
+  public getFatalError(): Error | null {
+    return this.fatalError;
   }
 
   public async migrateRemote(): Promise<void> {
@@ -118,6 +127,36 @@ export class TursoSync {
           statement.free();
         }
       }
+      const seqTable = await this.client.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence' LIMIT 1"
+      );
+      if (seqTable.rows.length > 0) {
+        const seqRows = await this.client.execute("SELECT name, seq FROM sqlite_sequence");
+        for (const row of seqRows.rows) {
+          const name = String(row.name);
+          const seq = Number(row.seq);
+          if (!Number.isFinite(seq)) continue;
+          const check = database.prepare("SELECT 1 FROM sqlite_sequence WHERE name = ?");
+          let exists = false;
+          try {
+            check.bind([name]);
+            exists = check.step();
+          } finally {
+            check.free();
+          }
+          const write = database.prepare(
+            exists
+              ? "UPDATE sqlite_sequence SET seq = ? WHERE name = ?"
+              : "INSERT INTO sqlite_sequence (seq, name) VALUES (?, ?)"
+          );
+          try {
+            write.bind([seq, name]);
+            write.step();
+          } finally {
+            write.free();
+          }
+        }
+      }
       database.run("COMMIT");
     } catch (error) {
       try { database.run("ROLLBACK"); } catch { /* ignore rollback error */ }
@@ -128,40 +167,67 @@ export class TursoSync {
   }
 
   public enqueue(statements: TursoStatement[]): void {
+    if (this.fatalError) {
+      throw this.fatalError;
+    }
     if (this.closed || statements.length === 0) return;
     const batch = statements.map((statement) => ({ sql: statement.sql, args: statement.args }));
     this.queue = this.queue.then(async () => {
+      if (this.fatalError) throw this.fatalError;
       await this.sendWithRetry(batch);
     }).catch((error: unknown) => {
+      const normalized = error instanceof Error ? error : new Error(String(error));
+      this.fatalError = normalized;
+      this.closed = true;
       console.error(JSON.stringify({
         time: new Date().toISOString(),
         level: "error",
         message: "turso sync failed",
-        error: error instanceof Error ? error.message : String(error)
+        error: normalized.message
       }));
       this.onFatal?.();
     });
   }
 
+  private async withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+        })
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
   private async sendWithRetry(batch: TursoStatement[]): Promise<void> {
-    const maxAttempts = 3;
+    const retryDelaysMs = [500, 1500, 3000];
+    const maxAttempts = retryDelaysMs.length + 1;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         if (batch.length === 1) {
-          await this.client.execute(batch[0]!);
+          await this.withTimeout(this.client.execute(batch[0]!), 10_000, "turso execute");
         } else {
-          await this.client.batch(batch, "write");
+          await this.withTimeout(this.client.batch(batch, "write"), 10_000, "turso batch");
         }
         return;
       } catch (error) {
         if (attempt === maxAttempts) throw error;
-        await new Promise((resolve) => setTimeout(resolve, attempt * 200));
+        await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt - 1]!));
       }
     }
   }
 
-  public async flush(): Promise<void> {
-    await this.queue;
+  public async flush(timeoutMs?: number): Promise<void> {
+    if (timeoutMs !== undefined) {
+      await this.withTimeout(this.queue, timeoutMs, "turso flush");
+    } else {
+      await this.queue;
+    }
+    if (this.fatalError) throw this.fatalError;
   }
 
   public async verifyUserDeleted(userId: string): Promise<void> {

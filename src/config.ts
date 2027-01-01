@@ -33,6 +33,16 @@ const envSchema = z.object({
 }).refine((config) => config.GUILD_VERIFICATION_PREP_THRESHOLD < config.GUILD_HARD_LIMIT, {
   message: "GUILD_VERIFICATION_PREP_THRESHOLD must be lower than GUILD_HARD_LIMIT",
   path: ["GUILD_VERIFICATION_PREP_THRESHOLD"]
+}).refine((config) => {
+  if (!config.TURSO_DATABASE_URL) return true;
+  const url = config.TURSO_DATABASE_URL.toLowerCase();
+  if (url.startsWith("libsql://") || url.startsWith("https://")) {
+    return Boolean(config.TURSO_AUTH_TOKEN);
+  }
+  return true;
+}, {
+  message: "TURSO_AUTH_TOKEN is required when TURSO_DATABASE_URL uses libsql:// or https://",
+  path: ["TURSO_AUTH_TOKEN"]
 });
 
 export type AppConfig = z.infer<typeof envSchema>;

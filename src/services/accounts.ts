@@ -109,6 +109,7 @@ export class AccountService {
         }
       }
       this.db.raw.prepare("DELETE FROM link_codes WHERE main_user_id=?").run(row.mainUserId);
+      this.db.raw.prepare("DELETE FROM guild_watches WHERE sub_user_id=?").run(row.subUserId);
       this.db.raw.prepare("DELETE FROM account_links WHERE sub_user_id=?").run(row.subUserId);
     });
     tx();

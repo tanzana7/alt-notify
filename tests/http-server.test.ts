@@ -55,4 +55,26 @@ describe("HTTP health check server", () => {
     const customConfig = loadConfig({ DISCORD_TOKEN: "t", DISCORD_CLIENT_ID: "c", PORT: "8080" });
     expect(customConfig.PORT).toBe(8080);
   });
+
+  it("returns 200 on GET /health when healthy and 503 when unhealthy", async () => {
+    let healthy = true;
+    const listeningPort = await new Promise<number>((resolve, reject) => {
+      const server = startHttpServer(0, resolve, reject, () => (healthy ? { ok: true } : { ok: false, reason: "gateway_not_ready" }));
+      servers.push(server);
+    });
+
+    const okRes = await request(listeningPort, "GET", "/health");
+    expect(okRes.status).toBe(200);
+    expect(JSON.parse(okRes.body)).toEqual({ status: "ok" });
+
+    healthy = false;
+    const failRes = await request(listeningPort, "GET", "/health");
+    expect(failRes.status).toBe(503);
+    expect(JSON.parse(failRes.body)).toEqual({ status: "unhealthy", reason: "gateway_not_ready" });
+
+    // GET / stays 200 ok for Render keep-alive
+    const rootRes = await request(listeningPort, "GET", "/");
+    expect(rootRes.status).toBe(200);
+    expect(rootRes.body).toBe("ok");
+  });
 });

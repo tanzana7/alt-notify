@@ -25,6 +25,8 @@ class SqliteFacade {
   private pendingStatements: TursoStatement[] = [];
   public constructor(private readonly database: SqlJsDatabase, private readonly persist: (statements: TursoStatement[]) => void, private readonly onFatal?: () => void) {}
   public assertHealthy(): void { if (this.poisoned) throw new FatalDatabasePersistenceError(); }
+  public isPoisoned(): boolean { return this.poisoned; }
+  public markPoisoned(): void { this.poisoned = true; }
   private save(): void {
     this.assertHealthy();
     const statements = this.pendingStatements.splice(0);
@@ -140,6 +142,12 @@ export class SqliteDatabase {
       }
     }, onFatalPersistenceError);
     this.raw.pragma("foreign_keys = ON");
+    if (this.tursoSync) {
+      this.tursoSync.setFatalHandler(() => {
+        this.raw.markPoisoned();
+        onFatalPersistenceError?.();
+      });
+    }
     if (!skipMigrate) this.migrate();
   }
 
@@ -203,8 +211,12 @@ export class SqliteDatabase {
     } finally { database?.close(); }
   }
 
-  public async flush(): Promise<void> {
-    await this.tursoSync?.flush();
+  public isHealthy(): boolean {
+    return !this.raw.isPoisoned() && !this.tursoSync?.getFatalError();
+  }
+
+  public async flush(timeoutMs?: number): Promise<void> {
+    await this.tursoSync?.flush(timeoutMs);
   }
 
   public close(): void {
