@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import initSqlJs, { type Database as SqlJsDatabase, type SqlValue } from "sql.js";
+import type { Client } from "@libsql/client";
+import { SCHEMA_SQL, TursoSync, toLibsqlArgs, type TursoConfig, type TursoStatement } from "./turso-sync.js";
 
 type Row = Record<string, unknown>;
 
@@ -20,11 +22,13 @@ class SqliteFacade {
   private inTransaction = false;
   private closed = false;
   private poisoned = false;
-  public constructor(private readonly database: SqlJsDatabase, private readonly persist: () => void, private readonly onFatal?: () => void) {}
+  private pendingStatements: TursoStatement[] = [];
+  public constructor(private readonly database: SqlJsDatabase, private readonly persist: (statements: TursoStatement[]) => void, private readonly onFatal?: () => void) {}
   public assertHealthy(): void { if (this.poisoned) throw new FatalDatabasePersistenceError(); }
   private save(): void {
     this.assertHealthy();
-    try { this.persist(); }
+    const statements = this.pendingStatements.splice(0);
+    try { this.persist(statements); }
     catch {
       // A committed sql.js change may now differ from the on-disk database.
       // No subsequent read, write, or graceful shutdown may use that memory.
@@ -34,7 +38,14 @@ class SqliteFacade {
     }
   }
   public prepare(sql: string): Statement { this.assertHealthy(); return new Statement(this, sql); }
-  public exec(sql: string): void { this.assertHealthy(); this.database.run(sql); this.save(); }
+  public exec(sql: string): void {
+    this.assertHealthy();
+    this.database.run(sql);
+    if (!sql.trimStart().toUpperCase().startsWith("PRAGMA")) {
+      this.pendingStatements.push({ sql, args: [] });
+    }
+    this.save();
+  }
   public pragma(value: string): void { this.exec(`PRAGMA ${value}`); }
   public transaction<T>(callback: () => T): () => T {
     return () => {
@@ -43,7 +54,11 @@ class SqliteFacade {
       this.inTransaction = true;
       let result: T;
       try { result = callback(); this.database.run("COMMIT"); }
-      catch (error) { try { this.database.run("ROLLBACK"); } finally { this.inTransaction = false; } throw error; }
+      catch (error) {
+        this.pendingStatements.splice(0);
+        try { this.database.run("ROLLBACK"); } finally { this.inTransaction = false; }
+        throw error;
+      }
       this.inTransaction = false;
       // COMMIT has already happened. A failed disk save must never be followed
       // by ROLLBACK or treated as an ordinary recoverable transaction error.
@@ -59,6 +74,9 @@ class SqliteFacade {
       statement.bind(params as SqlValue[]);
       statement.step();
       succeeded = true;
+      if (!sql.trimStart().toUpperCase().startsWith("PRAGMA")) {
+        this.pendingStatements.push({ sql, args: toLibsqlArgs(params) });
+      }
       const changes = this.database.getRowsModified();
       const lastInsertRowid = Number(this.database.exec("SELECT last_insert_rowid() AS id")[0]?.values[0]?.[0] ?? 0);
       return { changes, lastInsertRowid };
@@ -85,9 +103,19 @@ class SqliteFacade {
 export class SqliteDatabase {
   public readonly raw: SqliteFacade;
 
-  private constructor(private readonly filePath: string, database: SqlJsDatabase, persistToFile = true, onFatalPersistenceError?: () => void) {
+  private constructor(
+    private readonly filePath: string,
+    database: SqlJsDatabase,
+    persistToFile = true,
+    onFatalPersistenceError?: () => void,
+    private readonly tursoSync?: TursoSync,
+    skipMigrate = false
+  ) {
     if (persistToFile) fs.mkdirSync(path.dirname(path.resolve(filePath)), { recursive: true });
-    this.raw = new SqliteFacade(database, () => {
+    this.raw = new SqliteFacade(database, (statements) => {
+      if (this.tursoSync) {
+        this.tursoSync.enqueue(statements);
+      }
       if (!persistToFile) return;
       const bytes = database.export();
       // sql.js exports the complete database. Rename a sibling temporary file
@@ -112,11 +140,23 @@ export class SqliteDatabase {
       }
     }, onFatalPersistenceError);
     this.raw.pragma("foreign_keys = ON");
-    this.migrate();
+    if (!skipMigrate) this.migrate();
   }
 
-  public static async open(filePath: string, options: { requireExisting?: boolean; onFatalPersistenceError?: () => void } = {}): Promise<SqliteDatabase> {
+  public static async open(
+    filePath: string,
+    options: { requireExisting?: boolean; onFatalPersistenceError?: () => void; turso?: TursoConfig; tursoClient?: Client } = {}
+  ): Promise<SqliteDatabase> {
     const SQL = await loadSqlJs();
+    if (options.turso || options.tursoClient) {
+      const tursoSync = new TursoSync(options.turso ?? { url: "libsql://injected" }, options.onFatalPersistenceError, options.tursoClient);
+      await tursoSync.migrateRemote();
+      const database = new SQL.Database();
+      database.run("PRAGMA foreign_keys = ON");
+      database.run(SCHEMA_SQL);
+      await tursoSync.loadInto(database);
+      return new SqliteDatabase(filePath, database, false, options.onFatalPersistenceError, tursoSync, true);
+    }
     if (!options.requireExisting) {
       const bytes = fs.existsSync(filePath) ? new Uint8Array(fs.readFileSync(filePath)) : undefined;
       return new SqliteDatabase(filePath, new SQL.Database(bytes), true, options.onFatalPersistenceError);
@@ -163,11 +203,22 @@ export class SqliteDatabase {
     } finally { database?.close(); }
   }
 
-  public close(): void { this.raw.close(); }
+  public async flush(): Promise<void> {
+    await this.tursoSync?.flush();
+  }
+
+  public close(): void {
+    this.raw.close();
+    this.tursoSync?.close();
+  }
 
   /** Verify deletion against a separate on-disk instance, not the live WASM DB. */
   public async verifyUserDeletedOnDisk(userId: string): Promise<void> {
     this.raw.assertHealthy();
+    if (this.tursoSync) {
+      await this.tursoSync.verifyUserDeleted(userId);
+      return;
+    }
     if (!userId) throw new Error("invalid deletion identity");
     const stat = fs.lstatSync(this.filePath);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size === 0) throw new Error("database deletion verification failed");

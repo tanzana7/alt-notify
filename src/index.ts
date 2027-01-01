@@ -57,7 +57,14 @@ function failStopDatabase(): void {
   setImmediate(() => process.exit(1));
 }
 const isRender = process.env.RENDER === "true";
-const db = await SqliteDatabase.open(config.DATABASE_PATH, { requireExisting: !isRender, onFatalPersistenceError: failStopDatabase });
+const turso = config.TURSO_DATABASE_URL
+  ? { url: config.TURSO_DATABASE_URL, ...(config.TURSO_AUTH_TOKEN ? { authToken: config.TURSO_AUTH_TOKEN } : {}) }
+  : undefined;
+const db = await SqliteDatabase.open(config.DATABASE_PATH, {
+  requireExisting: !isRender && !turso,
+  onFatalPersistenceError: failStopDatabase,
+  ...(turso ? { turso } : {})
+});
 if (!isRender) {
   const privacyStatus = JSON.parse((await executeFile("sudo", ["-n", "/usr/local/sbin/altnoti-privacy", "status"], { timeout: 15_000 })).stdout) as { cleanupPending?: boolean; databaseDeleted?: boolean };
   if (typeof privacyStatus.cleanupPending !== "boolean" || typeof privacyStatus.databaseDeleted !== "boolean") throw new Error("Privacy deletion state invalid; service not started");
@@ -352,6 +359,7 @@ async function shutdown(signal: string): Promise<void> {
   // sent/failed before closing SQLite whenever the REST call completes.
   if (!(await notificationWorker.stop(20_000))) logger.warn("notification worker did not finish before shutdown timeout");
   client.destroy();
+  await db.flush();
   db.close();
 }
 process.once("SIGINT", () => { void shutdown("SIGINT"); });
